@@ -1,0 +1,4 @@
+.DS_Store
+/vendor/
+/Tests/vendor/
+/Tests/composer.lock

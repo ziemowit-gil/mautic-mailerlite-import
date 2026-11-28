@@ -1,0 +1,5 @@
+{
+    "description": "Tylko do testów poza Mautikiem: php Tests/smoke.php",
+    "require": { "symfony/http-client": "^6.4 || ^7.0" },
+    "autoload": { "psr-4": { "MauticPlugin\\MauticMailerLiteImportBundle\\": "../" } }
+}

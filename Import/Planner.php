@@ -1,0 +1,164 @@
+<?php
+
+declare(strict_types=1);
+
+namespace MauticPlugin\MauticMailerLiteImportBundle\Import;
+
+/**
+ * Decyduje, co zrobić z jednym subskrybentem — bez dostępu do bazy (łatwo testować i liczyć tryb próbny).
+ */
+final class Planner
+{
+    // Te same wartości co Mautic\LeadBundle\Entity\DoNotContact.
+    public const DNC_NONE         = 0;
+    public const DNC_UNSUBSCRIBED = 1;
+    public const DNC_BOUNCED      = 2;
+    public const DNC_MANUAL       = 3;
+
+    public const ENGAGEMENT_TAGS = ['ml-klikal', 'ml-otwieral', 'ml-nieaktywny', 'ml-bez-wysylek'];
+
+    public const STATUS_TAGS = [
+        'unsubscribed' => 'ml-wypisany',
+        'bounced'      => 'ml-odbity',
+        'junk'         => 'ml-spam',
+        'unconfirmed'  => 'ml-niepotwierdzony',
+    ];
+
+    public const GROUP_PREFIX   = 'ml-grupa-';
+    public const SEGMENT_PREFIX = 'ml-segment-';
+
+    /**
+     * @param array<string, string> $fieldMap  klucz pola MailerLite => alias pola Mautica
+     * @param list<string>          $baseTags  tagi dla aktywnych (np. mailerlite, newsletter)
+     */
+    public function __construct(
+        private array $fieldMap,
+        private array $baseTags = ['mailerlite', 'newsletter'],
+        private bool $overwrite = false,
+        private bool $engagement = true,
+        private bool $statusTags = true,
+    ) {
+    }
+
+    public function plan(Subscriber $s, ?ContactSnapshot $c): Plan
+    {
+        $p          = new Plan($s->email, $s->status);
+        $p->create  = null === $c;
+        $p->contactId = $c?->id;
+
+        // Pola. Pseudo-pola „_…” należą do MailerLite (statystyki, daty, status) — zawsze aktualne.
+        $values = $s->fields;
+        // Ktoś wypadł ze wszystkich grup/segmentów — wyczyść pole z ich listą.
+        foreach (['_groups' => $s->groups, '_segments' => $s->segments] as $key => $names) {
+            if ([] === $names && !isset($values[$key])) {
+                $values[$key] = '';
+            }
+        }
+
+        foreach ($values as $key => $value) {
+            $alias = $this->fieldMap[$key] ?? null;
+            if (null === $alias) {
+                if (!str_starts_with($key, '_')) {
+                    $p->unmappedFields[] = $key;
+                }
+                continue;
+            }
+            $current = null !== $c ? trim((string) ($c->fields[$alias] ?? '')) : '';
+            if (self::same($current, $value) || ('' === $value && null === $c)) {
+                continue;
+            }
+            if ('' === $current || $this->overwrite || str_starts_with($key, '_')) {
+                $p->fields[$alias] = $value;
+            } else {
+                $p->keptFields[] = $alias;
+            }
+        }
+
+        // Tagi.
+        $has = $c?->tags ?? [];
+        $add = ['mailerlite'];
+        $rem = [];
+        if ('active' === $s->status) {
+            $add = array_merge($add, $this->baseTags);
+            $rem[] = self::STATUS_TAGS['unconfirmed'];
+        } elseif ($this->statusTags && isset(self::STATUS_TAGS[$s->status])) {
+            $add[] = self::STATUS_TAGS[$s->status];
+        }
+
+        if ($this->engagement && null !== $s->sent) {
+            $tag = ($s->clicks ?? 0) > 0 ? 'ml-klikal' : (($s->opens ?? 0) > 0 ? 'ml-otwieral' : ($s->sent > 0 ? 'ml-nieaktywny' : 'ml-bez-wysylek'));
+            $add[] = $tag;
+            $rem   = array_merge($rem, array_diff(self::ENGAGEMENT_TAGS, [$tag]));
+        }
+
+        foreach ([[$s->groups, self::GROUP_PREFIX], [$s->segments, self::SEGMENT_PREFIX]] as [$names, $prefix]) {
+            if (null === $names) {
+                continue; // źródło nie zna przynależności — nie ruszamy
+            }
+            $want = [];
+            foreach ($names as $name) {
+                $slug = Slug::make($name);
+                if ('' !== $slug) {
+                    $want[] = $prefix.$slug;
+                }
+            }
+            $add = array_merge($add, $want);
+            foreach ($has as $t) {
+                if (str_starts_with($t, $prefix) && !in_array($t, $want, true)) {
+                    $rem[] = $t;
+                }
+            }
+        }
+
+        $add      = array_values(array_unique($add));
+        $p->addTags    = array_values(array_diff($add, $has));
+        $p->removeTags = array_values(array_intersect(array_diff(array_unique($rem), $add), $has));
+
+        // Segment newslettera — tylko aktywni.
+        $p->addToSegment = 'active' === $s->status && !($c?->inSegment ?? false);
+
+        // Do Not Contact — tylko dodajemy, nigdy nie zdejmujemy.
+        $current = $c?->dncReason ?? self::DNC_NONE;
+        [$reason, $comment] = match ($s->status) {
+            'unsubscribed' => [self::DNC_UNSUBSCRIBED, 'MailerLite: wypisany'.self::on($s->unsubscribedAt)],
+            'junk'         => [self::DNC_UNSUBSCRIBED, 'MailerLite: zgłoszenie spamu (junk)'],
+            'bounced'      => [self::DNC_BOUNCED, 'MailerLite: adres odbity (bounced)'],
+            default        => [self::DNC_NONE, ''],
+        };
+        if (self::DNC_NONE !== $reason) {
+            // Mautic nie nadpisuje wypisania innym powodem; ten sam powód = nic do zrobienia.
+            if (self::DNC_NONE === $current || ($current !== $reason && self::DNC_UNSUBSCRIBED !== $current)) {
+                $p->dncReason  = $reason;
+                $p->dncComment = $comment;
+            }
+        } elseif ('active' === $s->status && self::DNC_NONE !== $current) {
+            $p->blockedInMautic = true;
+        }
+
+        // Data dodania = data zapisu w MailerLite, jeśli wcześniejsza.
+        if (null !== $s->subscribedAt && (null === $c?->dateAdded || $s->subscribedAt < $c->dateAdded)) {
+            $p->dateAdded = $s->subscribedAt;
+        }
+
+        return $p;
+    }
+
+    private static function on(?\DateTimeImmutable $d): string
+    {
+        return null !== $d ? ' '.$d->format('Y-m-d') : '';
+    }
+
+    private static function same(string $a, string $b): bool
+    {
+        if ($a === $b) {
+            return true;
+        }
+        if (is_numeric($a) && is_numeric($b)) {
+            return abs((float) $a - (float) $b) < 0.0001;
+        }
+        $da = strtotime($a);
+        $db = strtotime($b);
+
+        return false !== $da && false !== $db && preg_match('/^\d{4}-\d\d-\d\d/', $a) && preg_match('/^\d{4}-\d\d-\d\d/', $b) && $da === $db;
+    }
+}
