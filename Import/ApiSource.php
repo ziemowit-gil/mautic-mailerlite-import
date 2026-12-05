@@ -36,11 +36,14 @@ final class ApiSource
 
     private int $requests = 0;
 
+    private ?HttpClientInterface $previewHttp = null;
+
     /** @var \Closure(int): void */
     private \Closure $sleeper;
 
-    public function __construct(private HttpClientInterface $http, ?\Closure $sleeper = null)
+    public function __construct(private HttpClientInterface $http, ?\Closure $sleeper = null, ?HttpClientInterface $previewHttp = null)
     {
+        $this->previewHttp = $previewHttp;
         $this->sleeper = $sleeper ?? static function (int $s): void { sleep($s); };
     }
 
@@ -106,25 +109,216 @@ final class ApiSource
     }
 
     /**
-     * Członkostwo w segmentach MailerLite (segment to zapisane filtry; API zwraca tylko aktywnych członków).
+     * Członkostwo w segmentach MailerLite we wszystkich podanych statusach (domyślnie API daje tylko aktywnych).
      *
      * @param array<string, array{name: string, total: int}> $segments
+     * @param list<string>                                    $statuses
      *
      * @return array<string, list<string>> e-mail => nazwy segmentów
      */
-    public function segmentMembership(array $segments): array
+    public function segmentMembership(array $segments, array $statuses = Subscriber::STATUSES): array
     {
         $out = [];
         foreach ($segments as $id => $seg) {
-            foreach ($this->cursor('segments/'.$id.'/subscribers', ['limit' => 1000]) as $row) {
-                $email = Subscriber::normalizeEmail((string) ($row['email'] ?? ''));
-                if (null !== $email) {
-                    $out[$email][] = $seg['name'];
+            foreach ($statuses as $status) {
+                foreach ($this->cursor('segments/'.$id.'/subscribers', ['filter[status]' => $status, 'limit' => 1000]) as $row) {
+                    $email = Subscriber::normalizeEmail((string) ($row['email'] ?? ''));
+                    if (null !== $email && !in_array($seg['name'], $out[$email] ?? [], true)) {
+                        $out[$email][] = $seg['name'];
+                    }
                 }
             }
         }
 
         return $out;
+    }
+
+    /**
+     * Wysłane kampanie MailerLite.
+     *
+     * @return list<MailItem>
+     */
+    public function campaigns(): array
+    {
+        $out = [];
+        foreach ($this->paged('campaigns', ['filter[status]' => 'sent', 'limit' => 100]) as $row) {
+            if (null !== $item = self::campaignToMail($row)) {
+                $out[] = $item;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * Maile ze wszystkich automatyzacji MailerLite (z opisem przebiegu automatyzacji).
+     *
+     * @param array<string, array{name: string, active: int}> $groups
+     *
+     * @return list<MailItem>
+     */
+    public function automationMails(array $groups = []): array
+    {
+        $out = [];
+        foreach ($this->paged('automations', ['limit' => 100]) as $row) {
+            $detail = $this->get('automations/'.$row['id'], [])['data'] ?? $row;
+            array_push($out, ...self::automationToMails((array) $detail, $groups));
+        }
+
+        return $out;
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     */
+    public static function campaignToMail(array $row): ?MailItem
+    {
+        $email = (array) (($row['emails'] ?? [])[0] ?? []);
+        if ([] === $email) {
+            return null;
+        }
+        $groupIds = $segmentIds = [];
+        foreach ((array) ($row['filter'] ?? []) as $and) {
+            foreach ((array) $and as $rule) {
+                $args = (array) ($rule['args'] ?? []);
+                if (!in_array($rule['operator'] ?? '', ['in_any', 'in_all', 'in'], true) || !isset($args[0], $args[1])) {
+                    continue;
+                }
+                $ids = array_map('strval', (array) $args[1]);
+                match ($args[0]) {
+                    'groups'   => array_push($groupIds, ...$ids),
+                    'segments' => array_push($segmentIds, ...$ids),
+                    default    => null,
+                };
+            }
+        }
+        $stats = (array) ($email['stats'] ?? $row['stats'] ?? []);
+        $sentAt = Subscriber::parseDate($row['finished_at'] ?? null) ?? Subscriber::parseDate($row['scheduled_for'] ?? null) ?? Subscriber::parseDate($row['created_at'] ?? null);
+
+        $desc = ['MailerLite: kampania '.($row['id'] ?? '?')];
+        if (null !== $sentAt) {
+            $desc[] = 'wysłana '.$sentAt->format('Y-m-d H:i');
+        }
+        if (isset($stats['sent'])) {
+            $desc[] = 'wysłano: '.(int) $stats['sent'];
+        }
+        foreach (['open_rate' => 'otwarcia', 'click_rate' => 'kliknięcia'] as $k => $label) {
+            if (null !== $r = self::rate($stats[$k] ?? null)) {
+                $desc[] = $label.': '.$r.'%';
+            }
+        }
+        $who = $row['filter_for_humans'] ?? '';
+        if (is_array($who)) {
+            $parts = [];
+            array_walk_recursive($who, static function ($v) use (&$parts): void { $parts[] = (string) $v; });
+            $who = implode(', ', $parts);
+        }
+        if ('' !== $who = trim((string) $who)) {
+            $desc[] = 'odbiorcy: '.$who;
+        }
+
+        return new MailItem(
+            kind: 'campaign',
+            mlId: (string) ($row['id'] ?? ''),
+            name: (string) ($row['name'] ?? $email['subject'] ?? 'Kampania'),
+            subject: (string) ($email['subject'] ?? ''),
+            fromEmail: (string) ($email['from'] ?? ''),
+            fromName: (string) ($email['from_name'] ?? ''),
+            previewUrl: (string) ($email['preview_url'] ?? ''),
+            plainText: (string) ($email['plain_text'] ?? ''),
+            sentAt: $sentAt,
+            groupIds: array_values(array_unique($groupIds)),
+            segmentIds: array_values(array_unique($segmentIds)),
+            description: implode(' · ', $desc),
+        );
+    }
+
+    /**
+     * @param array<string, mixed>                            $a
+     * @param array<string, array{name: string, active: int}> $groups
+     *
+     * @return list<MailItem>
+     */
+    public static function automationToMails(array $a, array $groups = []): array
+    {
+        $trigger = [];
+        $groupIds = [];
+        foreach ((array) ($a['triggers'] ?? []) as $t) {
+            $names = [];
+            foreach ((array) ($t['group_ids'] ?? []) as $gid) {
+                $groupIds[] = (string) $gid;
+                $names[]    = $groups[(string) $gid]['name'] ?? (string) $gid;
+            }
+            foreach ((array) ($t['groups'] ?? []) as $g) {
+                if (is_array($g) && isset($g['name']) && !in_array($g['name'], $names, true)) {
+                    $names[] = (string) $g['name'];
+                }
+            }
+            $trigger[] = (string) ($t['type'] ?? '?').([] !== $names ? ' ('.implode(', ', $names).')' : '');
+        }
+
+        $flow = [];
+        $mails = [];
+        foreach ((array) ($a['steps'] ?? []) as $step) {
+            $type = (string) ($step['type'] ?? '');
+            if ('delay' === $type) {
+                $flow[] = 'czekaj '.($step['value'] ?? '?').' '.match ($step['unit'] ?? '') {
+                    'minutes' => 'min', 'hours' => 'godz.', 'days' => 'dni', 'weeks' => 'tyg.', default => (string) ($step['unit'] ?? ''),
+                };
+            } elseif ('condition' === $type) {
+                $flow[] = 'warunek'.('' !== trim((string) ($step['description'] ?? '')) ? ': '.trim((string) $step['description']) : '');
+            } elseif ('email' === $type) {
+                $email = (array) ($step['email'] ?? []);
+                $mails[] = [$step, $email, count($mails) + 1];
+                $flow[]  = 'mail '.count($mails).': '.($step['subject'] ?? $email['subject'] ?? '');
+            } elseif ('' !== $type) {
+                $flow[] = $type;
+            }
+        }
+
+        $base = sprintf('MailerLite: automatyzacja %s „%s”%s · start: %s · przebieg: %s',
+            $a['id'] ?? '?', $a['name'] ?? '', !empty($a['enabled']) ? ' (włączona)' : ' (wyłączona)',
+            implode('; ', $trigger) ?: '—', implode(' → ', $flow) ?: '—');
+
+        $out = [];
+        foreach ($mails as [$step, $email, $n]) {
+            $out[] = new MailItem(
+                kind: 'automation',
+                mlId: (string) ($a['id'] ?? '').'#'.(string) ($step['id'] ?? $n),
+                name: sprintf('%s — %d. %s', (string) ($a['name'] ?? 'Automatyzacja'), $n, (string) ($step['subject'] ?? $email['subject'] ?? '')),
+                subject: (string) ($step['subject'] ?? $email['subject'] ?? ''),
+                fromEmail: (string) ($step['from'] ?? $email['from'] ?? ''),
+                fromName: (string) ($step['from_name'] ?? $email['from_name'] ?? ''),
+                previewUrl: (string) ($email['preview_url'] ?? ''),
+                plainText: (string) ($email['plain_text'] ?? ''),
+                sentAt: null,
+                groupIds: array_values(array_unique($groupIds)),
+                segmentIds: [],
+                description: $base,
+            );
+        }
+
+        return $out;
+    }
+
+    /**
+     * Treść HTML maila z publicznego podglądu MailerLite. Klucz API nie jest wysyłany.
+     */
+    public function previewHtml(string $url): ?string
+    {
+        $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+        $ok   = 'https' === parse_url($url, PHP_URL_SCHEME) && (bool) preg_match('/(^|\.)(mailerlite\.(com|io|app)|mlsend\.com|mlcdn\.com)$/', $host);
+        if (!$ok) {
+            return null;
+        }
+        try {
+            $response = ($this->previewHttp ??= \Symfony\Component\HttpClient\HttpClient::create(['timeout' => 30]))->request('GET', $url);
+            $html     = 200 === $response->getStatusCode() ? $response->getContent(false) : '';
+        } catch (\Throwable) {
+            return null;
+        }
+
+        return str_contains(strtolower($html), '<html') || str_contains(strtolower($html), '<table') ? $html : null;
     }
 
     /**

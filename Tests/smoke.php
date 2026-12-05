@@ -12,6 +12,7 @@ use MauticPlugin\MauticMailerLiteImportBundle\Import\ContactSnapshot;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\FileSource;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\Planner;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\Report;
+use MauticPlugin\MauticMailerLiteImportBundle\Import\SegmentCatalog;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\Subscriber;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\MockResponse;
@@ -51,7 +52,34 @@ $mock = new MockHttpClient(function (string $method, string $url) use (&$seen, &
         return $json([['id' => '9', 'name' => 'Zaangażowani 2025', 'total' => 1]], ['last_page' => 1]);
     }
     if (str_ends_with($path, '/segments/9/subscribers')) {
-        return $json([['email' => 'ALA@example.org']], ['next_cursor' => null]);
+        return match ($q['filter']['status'] ?? '') {
+            'active'       => $json([['email' => 'ALA@example.org']], ['next_cursor' => null]),
+            'unsubscribed' => $json([['email' => 'wypisany@example.org']], ['next_cursor' => null]),
+            default        => $json([], ['next_cursor' => null]),
+        };
+    }
+    if (str_ends_with($path, '/campaigns')) {
+        return $json([[
+            'id' => '77', 'name' => 'Newsletter listopad', 'status' => 'sent', 'finished_at' => '2026-11-20 09:00:00',
+            'filter' => [[['operator' => 'in_any', 'args' => ['groups', ['1']]]], [['operator' => 'in_any', 'args' => ['segments', ['9']]]]],
+            'filter_for_humans' => [['In any group: Szkolenia i wydarzenia']],
+            'emails' => [['subject' => 'Co nowego', 'from' => 'fundacja@example.org', 'from_name' => 'FEER', 'plain_text' => 'Treść <b>', 'preview_url' => 'https://preview.mailerlite.io/x/1',
+                'stats' => ['sent' => 120, 'open_rate' => ['float' => 0.42], 'click_rate' => ['float' => 0.05]]]],
+        ]], ['last_page' => 1]);
+    }
+    if (str_ends_with($path, '/automations')) {
+        return $json([['id' => '5', 'name' => 'Powitanie']], ['last_page' => 1]);
+    }
+    if (str_ends_with($path, '/automations/5')) {
+        return new MockResponse(json_encode(['data' => [
+            'id' => '5', 'name' => 'Powitanie', 'enabled' => true,
+            'triggers' => [['type' => 'subscriber_joins_group', 'group_ids' => ['1']]],
+            'steps' => [
+                ['id' => 's1', 'type' => 'email', 'subject' => 'Witaj', 'from' => 'fundacja@example.org', 'from_name' => 'FEER', 'email' => ['plain_text' => 'Cześć', 'preview_url' => 'https://evil.example.com/x']],
+                ['id' => 's2', 'type' => 'delay', 'value' => 3, 'unit' => 'days'],
+                ['id' => 's3', 'type' => 'email', 'subject' => 'Jak możemy pomóc', 'email' => ['plain_text' => 'Hej']],
+            ],
+        ]], JSON_THROW_ON_ERROR));
     }
     if (str_ends_with($path, '/subscribers')) {
         $status = $q['filter']['status'] ?? '';
@@ -90,7 +118,17 @@ check(isset($api->fields()['organizacja']), 'pola MailerLite');
 check(['1' => ['name' => 'Szkolenia i wydarzenia', 'active' => 1]] === $api->groups(), 'grupy');
 $segs = $api->segments();
 $membership = $api->segmentMembership($segs);
-check(['ala@example.org' => ['Zaangażowani 2025']] === $membership, 'członkostwo w segmentach (e-mail znormalizowany)');
+check(['ala@example.org' => ['Zaangażowani 2025'], 'wypisany@example.org' => ['Zaangażowani 2025']] === $membership, 'członkostwo w segmentach we wszystkich statusach (e-mail znormalizowany)');
+
+$camps = $api->campaigns();
+$c0 = $camps[0] ?? null;
+check(1 === count($camps) && 'MailerLite: Newsletter listopad (2026-11-20)' === $c0->mauticName() && ['1'] === $c0->groupIds && ['9'] === $c0->segmentIds, 'kampania: nazwa z datą, grupy i segmenty odbiorców');
+check(str_contains($c0->description, 'wysłano: 120') && str_contains($c0->description, 'otwarcia: 42%') && str_contains($c0->description, 'Szkolenia i wydarzenia'), 'kampania: statystyka i odbiorcy w opisie');
+check(str_contains($c0->fallbackHtml(), 'Treść &lt;b&gt;'), 'kampania: zapasowy HTML z tekstu (escapowany)');
+$auto = $api->automationMails($api->groups());
+check(2 === count($auto) && 'MailerLite automatyzacja: Powitanie — 1. Witaj' === $auto[0]->mauticName(), 'automatyzacja: 2 maile z numerem kroku');
+check(str_contains($auto[0]->description, 'subscriber_joins_group (Szkolenia i wydarzenia)') && str_contains($auto[0]->description, 'mail 1: Witaj → czekaj 3 dni → mail 2: Jak możemy pomóc'), 'automatyzacja: start i przebieg w opisie');
+check(null === $api->previewHtml('https://evil.example.com/x') && null === $api->previewHtml('http://preview.mailerlite.io/x'), 'podgląd HTML tylko z https MailerLite');
 
 $subs = [];
 $invalid = [];
@@ -111,7 +149,7 @@ check(['Szkolenia i wydarzenia'] === $ala->groups && '2024-03-01' === $ala->subs
 // ---------- Planowanie (tryb próbny na atrapie bazy Mautica) ----------
 echo "Planowanie\n";
 $map = ['name' => 'firstname', 'last_name' => 'lastname', 'organizacja' => 'ml_organizacja', '_id' => 'ml_id', '_sent' => 'ml_sent', '_opens' => 'ml_opens'];
-$planner = new Planner($map);
+$planner = new Planner($map, now: new DateTimeImmutable('2026-12-05'));
 $existing = [
     'ala@example.org' => new ContactSnapshot(10, ['firstname' => 'Alicja', 'lastname' => '', 'ml_sent' => '3'], ['mailerlite', 'ml-grupa-stara', 'ml-klikal'], 0, true, new DateTimeImmutable('2026-11-26 23:00:00')),
     'wypisany@example.org' => new ContactSnapshot(11, [], ['mailerlite'], 0, false, null),
@@ -142,10 +180,27 @@ check(null === $plans['odbity@example.org']->dncReason, 'odbity, ale w Mauticu j
 check(Planner::DNC_UNSUBSCRIBED === $plans['spam@example.org']->dncReason && str_contains($plans['spam@example.org']->dncComment, 'spam'), 'junk → DNC wypisany z komentarzem o spamie');
 
 $again = $planner->plan($subs['ala@example.org'], new ContactSnapshot(10, ['firstname' => 'Alicja', 'lastname' => 'Kot', 'ml_organizacja' => 'FEER', 'ml_id' => '1', 'ml_sent' => '4', 'ml_opens' => '2'],
-    ['mailerlite', 'newsletter', 'ml-otwieral', 'ml-grupa-szkolenia-i-wydarzenia', 'ml-segment-zaangazowani-2025'], 0, true, new DateTimeImmutable('2024-03-01 10:00:00')));
+    ['mailerlite', 'newsletter', 'ml-otwieral', 'ml-grupa-szkolenia-i-wydarzenia', 'ml-segment-zaangazowani-2025', 'ml-staz-ponad-rok', 'ml-zrodlo-form'], 0, true, new DateTimeImmutable('2024-03-01 10:00:00')));
 check(!$again->hasChanges(), 'ponowne uruchomienie po imporcie → bez zmian (idempotentne)');
 
 $active = $planner->plan($subs['ala@example.org'], new ContactSnapshot(10, [], [], Planner::DNC_UNSUBSCRIBED, true, null));
+check(in_array('ml-staz-ponad-rok', $plans['ala@example.org']->addTags, true) && in_array('ml-zrodlo-form', $plans['ala@example.org']->addTags, true), 'podziały: staż i źródło zapisu');
+
+echo "Porządki\n";
+check('Jan Kowalski-Nowak' === Planner::tidyName('jan kowalski-nowak') && 'Jan Kowalski' === Planner::tidyName('  JAN   KOWALSKI '), 'imię: wielkość liter i spacje');
+check('McDonald' === Planner::tidyName('McDonald'), 'imię zapisane mieszanie zostaje bez zmian');
+$messy = new Subscriber('ala@example.org', 'active', ['name' => 'ala'], [], [], new DateTimeImmutable('2026-11-01'));
+$tp = (new Planner(['name' => 'firstname'], now: new DateTimeImmutable('2026-12-05')))->plan($messy, new ContactSnapshot(10, ['firstname' => 'ALA'], [], 0, true, null));
+check('Ala' === ($tp->fields['firstname'] ?? null) && in_array('ml-staz-do-3-mies', $tp->addTags, true), 'ALA w Mauticu i ala w MailerLite → Ala; nowy zapis → ml-staz-do-3-mies');
+
+echo "Segmenty\n";
+$cat = SegmentCatalog::standard(['ml-zrodlo-form' => 'form']);
+$byAlias = array_column($cat, null, 'alias');
+check(isset($byAlias['ml-aktywni-zaangazowani'], $byAlias['ml-do-reaktywacji'], $byAlias['ml-wykluczenia'], $byAlias['ml-zrodlo-form']), 'gotowe podziały + źródło zapisu');
+$f = SegmentCatalog::filters($byAlias['ml-aktywni-zaangazowani'], ['mailerlite' => 1, 'ml-klikal' => 2, 'ml-otwieral' => 3, 'ml-wypisany' => 4]);
+check(3 === count($f) && ['2', '3'] === $f[1]['properties']['filter'] && '!in' === $f[2]['operator'] && ['4'] === $f[2]['properties']['filter'], 'filtry: wszystkie / którykolwiek / żaden');
+check(null === SegmentCatalog::filters($byAlias['ml-do-reaktywacji'], ['mailerlite' => 1]), 'brak tagu → segment pominięty');
+
 check($active->blockedInMautic && null === $active->dncReason, 'aktywny w MailerLite, wypisany w Mauticu → blokada zostaje');
 
 $csv = array_map(static fn ($l) => str_getcsv($l, ',', '"', ''), file($reportPath, FILE_IGNORE_NEW_LINES));

@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace MauticPlugin\MauticMailerLiteImportBundle\Command;
 
 use Doctrine\ORM\EntityManagerInterface;
+use Mautic\EmailBundle\Entity\Email;
+use Mautic\EmailBundle\Model\EmailModel;
+use Mautic\LeadBundle\Deduplicate\ContactMerger;
 use Mautic\LeadBundle\Entity\DoNotContact as DNC;
 use Mautic\LeadBundle\Entity\Lead;
 use Mautic\LeadBundle\Entity\LeadField;
@@ -17,9 +20,11 @@ use Mautic\LeadBundle\Model\TagModel;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\ApiSource;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\ContactSnapshot;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\FileSource;
+use MauticPlugin\MauticMailerLiteImportBundle\Import\MailItem;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\Plan;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\Planner;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\Report;
+use MauticPlugin\MauticMailerLiteImportBundle\Import\SegmentCatalog;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\Slug;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\Subscriber;
 use Psr\Log\LoggerInterface;
@@ -31,7 +36,7 @@ use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Style\SymfonyStyle;
 
-#[AsCommand(name: 'mautic:mailerlite:import', description: 'Importuje (i ponownie synchronizuje) subskrybentów MailerLite do Mautica: pola, grupy, segmenty, statusy, statystyki.')]
+#[AsCommand(name: 'mautic:mailerlite:import', description: 'Importuje (i ponownie synchronizuje) MailerLite do Mautica: kontakty, pola, grupy, segmenty, podziały, statusy, kampanie i maile automatyzacji; scala duplikaty.')]
 class ImportMailerLiteCommand extends Command
 {
     use LockableTrait;
@@ -56,6 +61,8 @@ class ImportMailerLiteCommand extends Command
         private DoNotContact $dncModel,
         private EntityManagerInterface $em,
         private LoggerInterface $logger,
+        private ContactMerger $merger,
+        private EmailModel $emailModel,
     ) {
         parent::__construct();
     }
@@ -75,6 +82,11 @@ class ImportMailerLiteCommand extends Command
             ->addOption('group-segments', null, InputOption::VALUE_NEGATABLE, 'Zakładaj segmenty Mautica dla grup i segmentów MailerLite (filtr po tagu).', true)
             ->addOption('ml-segments', null, InputOption::VALUE_NEGATABLE, 'Pobieraj członkostwo w segmentach MailerLite (tagi ml-segment-…).', true)
             ->addOption('engagement', null, InputOption::VALUE_NEGATABLE, 'Tagi zaangażowania ml-klikal / ml-otwieral / ml-nieaktywny / ml-bez-wysylek.', true)
+            ->addOption('splits', null, InputOption::VALUE_NEGATABLE, 'Podziały: tagi stażu i źródła zapisu oraz gotowe segmenty (zaangażowani, do reaktywacji, nowi, wykluczenia…).', true)
+            ->addOption('tidy', null, InputOption::VALUE_NEGATABLE, 'Porządkuj imię, nazwisko i miasto (JAN / jan → Jan), zbędne spacje i wielkość liter w e-mailach.', true)
+            ->addOption('merge-duplicates', null, InputOption::VALUE_NEGATABLE, 'Scalaj kontakty Mautica z tym samym e-mailem (inna wielkość liter, spacje) w najstarszy.', true)
+            ->addOption('campaigns', null, InputOption::VALUE_NEGATABLE, 'Przenieś wysłane kampanie jako maile Mautica (nieopublikowane, z treścią i statystyką w opisie).', true)
+            ->addOption('automations', null, InputOption::VALUE_NEGATABLE, 'Przenieś maile automatyzacji jako szablony maili Mautica z opisem przebiegu.', true)
             ->addOption('limit', 'l', InputOption::VALUE_REQUIRED, 'Przetwórz najwyżej tylu subskrybentów (do testów).')
             ->addOption('batch', 'b', InputOption::VALUE_REQUIRED, 'Co ilu kontaktów czyścić pamięć Doctrine.', '100')
             ->addOption('report', 'r', InputOption::VALUE_REQUIRED, 'Zapisz raport CSV (wiersz na subskrybenta).')
@@ -135,11 +147,13 @@ TXT);
             $io->text(sprintf('Źródło: API MailerLite — %d pól, %d grup.', count($mlFields), count($groups)));
             if ($input->getOption('ml-segments')) {
                 $segments   = $api->segments();
-                $membership = $api->segmentMembership($segments);
+                $membership = $api->segmentMembership($segments, $statuses);
                 $io->text(sprintf('Segmenty MailerLite: %d (%s).', count($segments), implode(', ', array_column($segments, 'name')) ?: '—'));
             }
             $source = $api->subscribers($statuses);
         }
+        $groups   ??= [];
+        $segments ??= [];
 
         // 2. Wczytaj subskrybentów (najpierw całość — potrzebna do mapowania pól z pliku i do raportu).
         $subs = [];
@@ -165,6 +179,11 @@ TXT);
         }
         $io->text(sprintf('Subskrybentów do przetworzenia: %d, błędnych adresów: %d.', count($subs), count($report->invalid)));
 
+        // 2b. Porządki w Mauticu: duplikaty i e-maile.
+        if ($input->getOption('merge-duplicates')) {
+            $this->mergeDuplicates($dryRun, $report, (bool) $input->getOption('tidy'));
+        }
+
         // 3. Mapowanie pól.
         $fieldMap = $this->buildFieldMap($input, $subs, $mlFields, $io, $dryRun, $report);
 
@@ -178,12 +197,14 @@ TXT);
             baseTags: $input->getOption('tag') ?: ['mailerlite', 'newsletter'],
             overwrite: (bool) $input->getOption('overwrite'),
             engagement: (bool) $input->getOption('engagement'),
+            splits: (bool) $input->getOption('splits'),
+            tidy: (bool) $input->getOption('tidy'),
         );
         $repo     = $this->leadModel->getRepository();
         $conn     = $this->em->getConnection();
         $progress = $io->createProgressBar(count($subs));
         $n        = 0;
-        $tagNames = ['group' => [], 'segment' => []];
+        $tagNames = ['group' => [], 'segment' => [], 'source' => []];
 
         foreach ($subs as $sub) {
             foreach ($sub->groups ?? [] as $g) {
@@ -191,6 +212,9 @@ TXT);
             }
             foreach ($sub->segments ?? [] as $s) {
                 $tagNames['segment'][Planner::SEGMENT_PREFIX.Slug::make($s)] = $s;
+            }
+            if ('' !== $src = trim((string) ($sub->fields['_source'] ?? ''))) {
+                $tagNames['source'][Planner::SOURCE_PREFIX.Slug::make($src)] = $src;
             }
 
             try {
@@ -222,7 +246,37 @@ TXT);
         if ($input->getOption('group-segments')) {
             foreach (['group' => 'MailerLite grupa: ', 'segment' => 'MailerLite segment: '] as $kind => $label) {
                 foreach ($tagNames[$kind] as $tag => $name) {
-                    $this->tagSegment($tag, $label.$name, $dryRun, $report);
+                    $desc = 'group' === $kind
+                        ? 'Kontakty z grupy MailerLite „'.$name.'” (tag '.$tag.', mautic:mailerlite:import).'
+                        : 'Członkowie segmentu MailerLite „'.$name.'” z ostatniego importu, we wszystkich statusach (tag '.$tag.'). Reguł segmentu API MailerLite nie udostępnia.';
+                    $this->ensureSegment(substr($tag, 0, 190), $label.$name, $desc, ['all' => [$tag], 'any' => [], 'none' => []], $dryRun, $report);
+                }
+            }
+        }
+        if ($input->getOption('splits')) {
+            foreach (SegmentCatalog::standard($tagNames['source']) as $def) {
+                $this->ensureSegment($def['alias'], $def['name'], $def['description'].' (mautic:mailerlite:import)', $def, $dryRun, $report);
+            }
+        }
+
+        // 6b. Kampanie i maile automatyzacji.
+        if (null !== $api && ($input->getOption('campaigns') || $input->getOption('automations'))) {
+            $mails = [];
+            if ($input->getOption('campaigns')) {
+                $mails = $api->campaigns();
+                $io->text(sprintf('Kampanie MailerLite (wysłane): %d.', count($mails)));
+            }
+            if ($input->getOption('automations')) {
+                $auto = $api->automationMails($groups);
+                $io->text(sprintf('Maile automatyzacji MailerLite: %d.', count($auto)));
+                $mails = array_merge($mails, $auto);
+            }
+            foreach ($mails as $mail) {
+                try {
+                    $this->importMail($mail, $api, $groups, $segments, $dryRun, $report);
+                } catch (\Throwable $e) {
+                    $report->errors[] = 'mail „'.$mail->name.'”: '.$e->getMessage();
+                    $this->logger->error('MailerLite import maila '.$mail->mlId.': '.$e->getMessage(), ['exception' => $e]);
                 }
             }
         }
@@ -440,33 +494,147 @@ TXT);
         }
     }
 
-    private function tagSegment(string $tag, string $name, bool $dryRun, Report $report): void
+    /**
+     * @param array{all: list<string>, any: list<string>, none: list<string>} $def
+     */
+    private function ensureSegment(string $alias, string $name, string $desc, array $def, bool $dryRun, Report $report): void
     {
-        $alias = substr($tag, 0, 190);
-        $list  = $this->listModel->getRepository()->findOneBy(['alias' => $alias]);
-        $tagEntity = $this->tagModel->getRepository()->findOneBy(['tag' => $tag]);
-        if ($list instanceof LeadList && null !== $tagEntity) {
+        if ($this->listModel->getRepository()->findOneBy(['alias' => $alias]) instanceof LeadList) {
             return; // istnieje — nie nadpisujemy zmian zrobionych w panelu
         }
-        $report->notes[] = ($dryRun ? 'Założyłbym' : 'Zakładam').' segment „'.$name.'” (tag '.$tag.')';
-        if ($dryRun || null === $tagEntity) {
+        $tagIds = [];
+        foreach (array_merge($def['all'], $def['any'], $def['none']) as $tag) {
+            $entity = $this->tagModel->getRepository()->findOneBy(['tag' => $tag]);
+            if (null !== $entity) {
+                $tagIds[$tag] = (int) $entity->getId();
+            }
+        }
+        $filters = SegmentCatalog::filters($def, $tagIds);
+        if (null === $filters && !$dryRun) {
+            return; // nikt nie ma jeszcze potrzebnego tagu
+        }
+        $report->inc($dryRun ? 'segmenty do założenia' : 'segmenty założone');
+        $report->notes[] = ($dryRun ? 'Założyłbym' : 'Zakładam').' segment „'.$name.'”';
+        if ($dryRun) {
             return;
         }
-        $list ??= new LeadList();
-        $list->setName($name);
+        $list = new LeadList();
+        $list->setName(mb_substr($name, 0, 190));
         $list->setAlias($alias);
-        $list->setDescription('Kontakty z tagiem '.$tag.' (mautic:mailerlite:import).');
+        $list->setDescription($desc);
         $list->setIsPublished(true);
         $list->setIsGlobal(false);
-        $list->setFilters([[
-            'glue'       => 'and',
-            'field'      => 'tags',
-            'object'     => 'lead',
-            'type'       => 'tags',
-            'operator'   => 'in',
-            'properties' => ['filter' => [(string) $tagEntity->getId()]],
-        ]]);
+        $list->setFilters($filters);
         $this->listModel->saveEntity($list);
+    }
+
+    /**
+     * Scala kontakty z tym samym e-mailem (różnica wielkości liter albo spacji) w najstarszy i porządkuje zapis e-maili.
+     */
+    private function mergeDuplicates(bool $dryRun, Report $report, bool $tidyEmails): void
+    {
+        $conn  = $this->em->getConnection();
+        $table = MAUTIC_TABLE_PREFIX.'leads';
+        $rows  = $conn->fetchAllAssociative(
+            "SELECT LOWER(TRIM(email)) AS e, GROUP_CONCAT(id ORDER BY id) AS ids FROM {$table} WHERE email IS NOT NULL AND TRIM(email) <> '' GROUP BY LOWER(TRIM(email)) HAVING COUNT(*) > 1"
+        );
+        $repo = $this->leadModel->getRepository();
+        foreach ($rows as $row) {
+            $ids = array_map('intval', explode(',', (string) $row['ids']));
+            $report->inc('duplikaty w Mauticu: adresy', 1);
+            $report->inc($dryRun ? 'duplikaty do scalenia: kontakty' : 'duplikaty scalone: kontakty', count($ids) - 1);
+            if ($dryRun) {
+                continue;
+            }
+            $winnerId = array_shift($ids);
+            foreach ($ids as $loserId) {
+                $winner = $repo->getEntity($winnerId);
+                $loser  = $repo->getEntity($loserId);
+                if (!$winner instanceof Lead || !$loser instanceof Lead) {
+                    continue;
+                }
+                try {
+                    $this->merger->merge($winner, $loser);
+                } catch (\Throwable $e) {
+                    $report->errors[] = sprintf('scalanie %s (#%d ← #%d): %s', $row['e'], $winnerId, $loserId, $e->getMessage());
+                }
+                $this->em->clear();
+            }
+        }
+
+        if ($tidyEmails) {
+            $where = "email IS NOT NULL AND BINARY email <> BINARY LOWER(TRIM(email))";
+            $n     = (int) $conn->fetchOne("SELECT COUNT(*) FROM {$table} WHERE {$where}");
+            if ($n > 0) {
+                $report->inc($dryRun ? 'e-maile do uporządkowania (wielkie litery, spacje)' : 'e-maile uporządkowane (wielkie litery, spacje)', $n);
+                if (!$dryRun) {
+                    $conn->executeStatement("UPDATE {$table} SET email = LOWER(TRIM(email)) WHERE {$where}");
+                }
+            }
+        }
+    }
+
+    /**
+     * @param array<string, array{name: string, active: int}> $groups
+     * @param array<string, array{name: string, total: int}>  $segments
+     */
+    private function importMail(MailItem $mail, ApiSource $api, array $groups, array $segments, bool $dryRun, Report $report): void
+    {
+        $name  = $mail->mauticName();
+        $label = 'campaign' === $mail->kind ? 'kampanie' : 'maile automatyzacji';
+        if ($this->emailModel->getRepository()->findOneBy(['name' => $name]) instanceof Email) {
+            $report->inc($label.': już w Mauticu');
+
+            return;
+        }
+        $report->inc($label.($dryRun ? ': do przeniesienia' : ': przeniesione'));
+        if ($dryRun) {
+            return;
+        }
+
+        $html = ('' !== $mail->previewUrl ? $api->previewHtml($mail->previewUrl) : null);
+        if (null === $html) {
+            $report->inc($label.': bez HTML (treść z wersji tekstowej)');
+            $html = $mail->fallbackHtml();
+        }
+
+        $email = new Email();
+        $email->setName($name);
+        $email->setSubject('' !== $mail->subject ? $mail->subject : $mail->name);
+        $email->setFromAddress('' !== $mail->fromEmail ? $mail->fromEmail : null);
+        $email->setFromName('' !== $mail->fromName ? $mail->fromName : null);
+        $email->setCustomHtml($html);
+        $email->setPlainText('' !== $mail->plainText ? $mail->plainText : null);
+        $email->setTemplate('mautic_code_mode');
+        $email->setLanguage('pl');
+        $email->setDescription(mb_substr($mail->description, 0, 60000));
+        $email->setIsPublished(false);
+        $email->setEmailType('campaign' === $mail->kind ? 'list' : 'template');
+
+        if ('campaign' === $mail->kind) {
+            $aliases = [];
+            foreach ($mail->groupIds as $id) {
+                if (isset($groups[$id])) {
+                    $aliases[] = substr(Planner::GROUP_PREFIX.Slug::make($groups[$id]['name']), 0, 190);
+                }
+            }
+            foreach ($mail->segmentIds as $id) {
+                if (isset($segments[$id])) {
+                    $aliases[] = substr(Planner::SEGMENT_PREFIX.Slug::make($segments[$id]['name']), 0, 190);
+                }
+            }
+            if ([] === $aliases) {
+                $aliases[] = 'newsletter-mailerlite';
+            }
+            foreach (array_unique($aliases) as $alias) {
+                $list = $this->listModel->getRepository()->findOneBy(['alias' => $alias]);
+                if ($list instanceof LeadList) {
+                    $email->addList($list);
+                }
+            }
+        }
+
+        $this->emailModel->saveEntity($email);
     }
 
     private function summary(SymfonyStyle $io, Report $r, bool $dryRun, ?ApiSource $api, float $secs, mixed $csv): void
