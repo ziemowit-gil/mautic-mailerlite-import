@@ -1,24 +1,61 @@
-# MailerLite Import dla Mautica 5/6
+# MailerLite Import dla Mautica 5 i 6
 
-Plugin dodaje komendę `mautic:mailerlite:import`, która przenosi z MailerLite do Mautica kontakty, grupy, segmenty, kampanie i maile automatyzacji, a przy kolejnych uruchomieniach synchronizuje kontakty. Przy okazji scala duplikaty i porządkuje zapis imion i e-maili.
-
-- **Bez dubli.** Kontakt jest szukany po e-mailu, więc komendę można uruchamiać dowolnie wiele razy, także z crona.
-- **Wszystkie statusy.** Komenda pobiera statusy `active`, `unsubscribed`, `unconfirmed`, `bounced` i `junk`.
-- **Pola.** Pola standardowe trafiają do pól Mautica (imię, nazwisko, firma, miasto, województwo, kod, kraj, telefon). Pola własne i dane MailerLite (ID, źródło, daty zapisu, wypisania i potwierdzenia, IP, liczba wysłanych, otwarć i kliknięć, % otwarć i kliknięć, lista grup i segmentów) trafiają do pól `ml_…`. Brakujące pola komenda zakłada sama.
-- **Grupy MailerLite.** Każda grupa staje się tagiem `ml-grupa-<nazwa>` i dynamicznym segmentem Mautica „MailerLite grupa: …” z filtrem po tym tagu.
-- **Segmenty MailerLite.** Każdy segment staje się tagiem `ml-segment-<nazwa>` i segmentem „MailerLite segment: …”. Członków komenda pobiera we wszystkich statusach, więc wypisani i odbici też są w segmencie. API MailerLite podaje tylko nazwę i członków segmentu, bez jego reguł. Dlatego segment w Mauticu filtruje po tagu, a tag odświeża każdy import. Po wyłączeniu MailerLite zostaje skład z ostatniego importu. Na bieżąco działają wtedy gotowe podziały.
-- **Gotowe podziały.** Komenda zakłada dynamiczne segmenty: aktywni zaangażowani, klikający, otwierający bez kliknięć, do reaktywacji, bez wysyłek, nowi (do 3 miesięcy), na liście 3–12 miesięcy, ponad rok, niepotwierdzeni, wykluczenia (wypisani, odbici, spam) i po jednym na każde źródło zapisu. Segmenty dla aktywnych pomijają kontakty z tagami wypisania, odbicia, spamu i braku potwierdzenia. Opierają się na tagach `ml-staz-…` i `ml-zrodlo-…`, które nadaje import.
-- **Scalanie duplikatów.** Przed importem komenda szuka w Mauticu kontaktów z tym samym e-mailem, różniących się wielkością liter albo spacjami, i scala je w najstarszy mechanizmem scalania Mautica. Potem zapisuje wszystkie e-maile małymi literami, bez spacji.
-- **Porządki w danych.** Imię, nazwisko i miasto zapisane samymi wielkimi albo samymi małymi literami dostają poprawną wielkość liter (JAN → Jan). Zapis mieszany zostaje bez zmian (McDonald). Gdy w Mauticu jest „ALA”, a w MailerLite „ala”, komenda poprawia to na „Ala” także bez `--overwrite`. Zbędne spacje znikają.
-- **Kampanie.** Każda wysłana kampania staje się nieopublikowanym mailem segmentowym Mautica „MailerLite: <nazwa> (<data>)”. Treść HTML pochodzi z publicznego podglądu MailerLite, do którego klucz API nie jest wysyłany. Gdy podglądu nie ma, mail dostaje treść z wersji tekstowej. Odbiorcami są segmenty grup i segmentów MailerLite, do których kampania poszła. Opis maila podaje datę wysyłki, liczbę wysłanych oraz % otwarć i kliknięć.
-- **Automatyzacje.** Każdy mail z automatyzacji staje się szablonem maila Mautica „MailerLite automatyzacja: <nazwa> — <nr>. <temat>”. Opis podaje start automatyzacji (np. dołączenie do grupy) i przebieg kroków: maile, odstępy, warunki. Kampanię w kreatorze Mautica składasz z tych maili ręcznie, bo API nie podaje pełnej logiki warunków.
-- **Zaangażowanie.** Komenda nadaje jeden z rozłącznych tagów: `ml-klikal`, `ml-otwieral`, `ml-nieaktywny` albo `ml-bez-wysylek`. Na tych tagach opierają się segmenty fal 3–6.
-- **Statusy jako Do Not Contact.** `unsubscribed` → DNC „wypisany”, `junk` (zgłoszenie spamu) → DNC „wypisany” z komentarzem, `bounced` → DNC „odbity”. Dodatkowo kontakt dostaje tag `ml-wypisany`, `ml-spam`, `ml-odbity` albo `ml-niepotwierdzony`. **Import nigdy nie zdejmuje blokady.** Zrobisz to tylko ręcznie w Mauticu.
-- **Segment newslettera.** Aktywni trafiają do statycznego segmentu `newsletter-mailerlite`, czyli „Newsletter (MailerLite)”.
-- **Data dodania kontaktu.** Komenda cofa ją do daty zapisu w MailerLite, jeśli ta jest wcześniejsza.
-- **Tryb próbny i raport.** `--dry-run` niczego nie zapisuje. Podsumowanie pokazuje, co by się stało, a `--report` zapisuje plik CSV z wierszem na każdy kontakt.
+Plugin dodaje komendę `mautic:mailerlite:import`. Przenosi z MailerLite do Mautica kontakty, grupy, segmenty, kampanie i maile automatyzacji, a przy kolejnych uruchomieniach synchronizuje kontakty. Przy okazji scala duplikaty i porządkuje zapis imion i e-maili.
 
 Do MailerLite komenda wysyła wyłącznie zapytania GET, więc niczego tam nie zmienia.
+
+## Co przenosi
+
+### Kontakty
+
+- **Bez dubli.** Kontakt jest szukany po e-mailu, więc komendę można uruchamiać dowolnie wiele razy, także z crona.
+- **Wszystkie statusy:** `active`, `unsubscribed`, `unconfirmed`, `bounced` i `junk`.
+- **Pola.** Pola standardowe trafiają do pól Mautica (imię, nazwisko, firma, miasto, województwo, kod, kraj, telefon). Pola własne i dane MailerLite trafiają do pól `ml_…`: ID, źródło, daty zapisu, wypisania i potwierdzenia, IP, liczba wysłanych, otwarć i kliknięć, % otwarć i kliknięć, lista grup i segmentów. Brakujące pola komenda zakłada sama.
+- **Do Not Contact.** `unsubscribed` daje blokadę „wypisany”, `junk` (zgłoszenie spamu) też „wypisany”, z komentarzem, a `bounced` daje „odbity”. Kontakt dostaje też tag `ml-wypisany`, `ml-spam`, `ml-odbity` albo `ml-niepotwierdzony`. **Import nigdy nie zdejmuje blokady.** Zdjąć ją można tylko ręcznie w Mauticu.
+- **Segment newslettera.** Aktywni trafiają do statycznego segmentu „Newsletter (MailerLite)” (`newsletter-mailerlite`).
+- **Data dodania** kontaktu cofa się do daty zapisu w MailerLite, jeśli ta jest wcześniejsza.
+
+### Grupy i segmenty
+
+- **Grupy.** Każda grupa staje się tagiem `ml-grupa-<nazwa>` i dynamicznym segmentem „MailerLite grupa: …” z filtrem po tym tagu.
+- **Segmenty.** Każdy segment staje się tagiem `ml-segment-<nazwa>` i segmentem „MailerLite segment: …”. Członkowie są pobierani we wszystkich statusach, więc wypisani i odbici też w nim są.
+- **Reguły segmentów.** API MailerLite podaje tylko nazwę i członków segmentu, bez jego reguł. Dlatego segment w Mauticu filtruje po tagu, a tag odświeża każdy import. Po wyłączeniu MailerLite zostaje skład z ostatniego importu, a na bieżąco działają gotowe podziały.
+
+### Gotowe podziały
+
+Komenda nadaje tagi i zakłada z nich dynamiczne segmenty „MailerLite: …”:
+
+| Segment | Kto w nim jest |
+|---|---|
+| aktywni zaangażowani | klikali albo otwierali maile |
+| aktywni klikający | klikali w linki |
+| aktywni otwierający, bez kliknięć | otwierali, ale nie klikali |
+| do reaktywacji | dostawali maile, ale żadnego nie otworzyli |
+| bez wysyłek | nie dostali jeszcze żadnego maila |
+| nowi (do 3 miesięcy) | zapisani w ostatnich 3 miesiącach |
+| na liście od 3 do 12 miesięcy | zapisani 3–12 miesięcy temu |
+| na liście ponad rok | zapisani ponad rok temu |
+| niepotwierdzeni | nie potwierdzili zapisu |
+| wykluczenia | wypisani, odbici i zgłoszenia spamu |
+| źródło zapisu „…” | po jednym segmencie na każde źródło (formularz, import, API…) |
+
+Segmenty dla aktywnych pomijają kontakty z tagami wypisania, odbicia, spamu i braku potwierdzenia. Opierają się na tagach zaangażowania (`ml-klikal`, `ml-otwieral`, `ml-nieaktywny`, `ml-bez-wysylek`), stażu (`ml-staz-…`) i źródła (`ml-zrodlo-…`). Staż liczy się w chwili importu, więc po wyłączeniu MailerLite segmenty „nowi” i „na liście…” przestają się zmieniać.
+
+### Kampanie i automatyzacje
+
+- **Kampanie.** Każda wysłana kampania staje się nieopublikowanym mailem segmentowym Mautica „MailerLite: <nazwa> (<data>)”. Treść HTML pochodzi z publicznego podglądu MailerLite (klucz API nie jest tam wysyłany). Gdy podglądu nie ma, mail dostaje treść z wersji tekstowej. Odbiorcami są segmenty grup i segmentów MailerLite, do których kampania poszła. Opis maila podaje datę wysyłki, liczbę wysłanych oraz % otwarć i kliknięć.
+- **Automatyzacje.** Każdy mail z automatyzacji staje się szablonem maila Mautica „MailerLite automatyzacja: <nazwa> — <nr>. <temat>”. Opis podaje, co uruchamia automatyzację (np. dołączenie do grupy), i jej przebieg: maile, odstępy, warunki. Kampanię w kreatorze Mautica trzeba złożyć z tych maili ręcznie, bo API nie podaje pełnej logiki warunków.
+
+### Czego nie przenosi
+
+- Pojedynczych otwarć i kliknięć, czyli historii aktywności kontaktu. Sumy trafiają do pól `ml_…`, tagów zaangażowania i opisów maili.
+- Formularzy: API MailerLite nie podaje ich w postaci, którą da się odtworzyć. Formularze trzeba zrobić w Mauticu od nowa i podpiąć pod segment newslettera.
+
+## Porządki w kontaktach
+
+- **Scalanie duplikatów.** Przed importem komenda szuka w Mauticu kontaktów z tym samym e-mailem, różniących się wielkością liter albo spacjami, i scala je w najstarszy mechanizmem scalania Mautica. Potem zapisuje wszystkie e-maile małymi literami, bez spacji.
+- **Wielkość liter.** Imię, nazwisko i miasto zapisane samymi wielkimi albo samymi małymi literami dostają poprawną wielkość liter (JAN → Jan). Zapis mieszany zostaje bez zmian (McDonald). Gdy w Mauticu jest „ALA”, a w MailerLite „ala”, komenda poprawia to na „Ala” także bez `--overwrite`.
+- **Spacje.** Zbędne spacje w polach znikają.
 
 ## Zasady przy istniejących kontaktach
 
@@ -26,15 +63,15 @@ Do MailerLite komenda wysyła wyłącznie zapytania GET, więc niczego tam nie z
 |---|---|
 | Imię, nazwisko i inne pola zwykłe | Komenda uzupełnia tylko **puste** pola. Inne wartości w Mauticu zostają, a raport wymienia je w kolumnie `pola_zostawione`. `--overwrite` nadpisuje. |
 | Pola `ml_…` ze statystykami, statusem, datami, grupami i segmentami | Zawsze aktualizowane, bo to lustro MailerLite. |
-| Tagi `ml-grupa-…`, `ml-segment-…` i `ml-<zaangażowanie>` | Komenda ustawia je tak, jak jest teraz w MailerLite, i usuwa nieaktualne. Innych tagów nie dotyka. |
+| Tagi `ml-…` (grupy, segmenty, zaangażowanie, staż, źródło) | Komenda ustawia je tak, jak jest teraz w MailerLite, i usuwa nieaktualne. Innych tagów nie dotyka. |
 | Do Not Contact | Komenda tylko dodaje blokady. Wypisania w Mauticu nie zmienia na „odbity”. Kogoś, kto jest aktywny w MailerLite, a zablokowany w Mauticu, zostawia zablokowanego i tylko liczy go w raporcie. |
 | Segmenty Mautica założone wcześniej | Nie są nadpisywane, więc zmiany z panelu zostają. |
 | Kampanie i maile automatyzacji | Gdy mail o tej nazwie już jest w Mauticu, komenda go pomija. |
-| Duplikaty | Wygrywa najstarszy kontakt. Scalenia nie da się cofnąć, więc najpierw `--dry-run`. |
+| Duplikaty | Wygrywa najstarszy kontakt. **Scalenia nie da się cofnąć**, więc najpierw `--dry-run`. |
 
 ## Instalacja
 
-Mautic 6, PHP 8.1 lub nowszy:
+Mautic 5 albo 6, PHP 8.1 lub nowszy:
 
 ```bash
 cd /ścieżka/do/mautica/plugins
@@ -44,11 +81,13 @@ php bin/console cache:clear
 php bin/console mautic:plugins:reload
 ```
 
-Katalog musi się nazywać `MauticMailerLiteImportBundle`. Na marketing.feer.org.pl (MyDevil s89) zamiast `php bin/console` użyj `~/mautic/bin/console`.
+Katalog musi się nazywać `MauticMailerLiteImportBundle`. Aktualizacja: `git -C plugins/MauticMailerLiteImportBundle pull` i `cache:clear`.
+
+Na marketing.feer.org.pl (MyDevil s89) katalog `plugins` jest w `~/domains/marketing.feer.org.pl/public_html`, a zamiast `php bin/console` używa się `~/mautic/bin/console`.
 
 ### Klucz API
 
-Klucz utworzysz w MailerLite: Integrations → MailerLite API → Generate new token. To klucz nowego API (`connect.mailerlite.com`). Komenda szuka go kolejno w tych miejscach:
+Klucz tworzy się w MailerLite: Integrations → MailerLite API → Generate new token. To klucz nowego API (`connect.mailerlite.com`). Komenda szuka go kolejno w tych miejscach:
 
 1. `--key-file=/ścieżka`,
 2. zmienna `MAILERLITE_API_KEY`,
@@ -62,7 +101,7 @@ umask 077; printf '%s' 'TU-KLUCZ' > ~/mautic/secrets/mailerlite-api-key
 
 ## Użycie
 
-Najpierw zawsze tryb próbny z raportem:
+Najpierw zawsze tryb próbny z raportem. Pokaże, ile duplikatów zostałoby scalonych, ile kontaktów, segmentów i maili powstałoby:
 
 ```bash
 ~/mautic/bin/console mautic:mailerlite:import --dry-run --report=$HOME/mautic/logs/ml-proba.csv -v
@@ -80,7 +119,7 @@ Najważniejsze opcje:
 |---|---|
 | `--dry-run` | Tylko odczyt i raport. |
 | `--report=plik.csv` | Raport z wierszem na każdy kontakt: akcja, pola, tagi, segment, DNC. |
-| `--file=eksport.tsv` | Czyta eksport CSV albo TSV z MailerLite zamiast API. Rozpozna kolumny Subscriber/Email, Status, Sent, Opens, Clicks, Subscribed, Groups i pozostałe jako pola. |
+| `--file=eksport.tsv` | Czyta eksport CSV albo TSV z MailerLite zamiast API. Rozpoznaje kolumny Subscriber/Email, Status, Sent, Opens, Clicks, Subscribed i Groups, a pozostałe traktuje jako pola. Z pliku nie da się przenieść segmentów, kampanii ani automatyzacji. |
 | `--status=active,unsubscribed` | Przetwarza tylko wybrane statusy. Domyślnie wszystkie. |
 | `--overwrite` | Nadpisuje wypełnione pola zwykłe. |
 | `--map=klucz=alias` | Własne mapowanie, np. `--map=organizacja=company`. Pusty alias (`--map=phone=`) pomija pole. Pseudo-pola: `_id`, `_source`, `_status`, `_subscribed_at`, `_unsubscribed_at`, `_opted_in_at`, `_ip`, `_optin_ip`, `_sent`, `_opens`, `_clicks`, `_open_rate`, `_click_rate`, `_groups`, `_segments`. |
@@ -97,7 +136,7 @@ Najważniejsze opcje:
 | `--tag=x --tag=y` | Tagi dla aktywnych zamiast `mailerlite` i `newsletter`. |
 | `--limit=20` | Tylko pierwszych N subskrybentów, do testów. |
 
-Komenda ma blokadę, więc dwa importy naraz się nie uruchomią. Kod wyjścia jest różny od 0, gdy przy którymś kontakcie wystąpił błąd. Szczegóły błędów i podsumowanie trafiają do logu Mautica (`var/logs`).
+Komenda ma blokadę, więc dwa importy naraz się nie uruchomią. Kod wyjścia jest różny od 0, gdy przy którymś kontakcie albo mailu wystąpił błąd. Szczegóły błędów i podsumowanie trafiają do logu Mautica (`var/logs`).
 
 ### Cyklicznie (opcjonalnie)
 
@@ -107,15 +146,13 @@ Dopóki MailerLite działa równolegle, import można uruchamiać np. raz na dob
 30 3 * * * $HOME/mautic/bin/console mautic:mailerlite:import --report=$HOME/mautic/logs/ml-import.csv >/dev/null 2>&1
 ```
 
-Nowe segmenty grup Mautic przeliczy w zwykłym cronie `mautic:segments:update`.
+Członków nowych segmentów Mautic przelicza w zwykłym cronie `mautic:segments:update`.
 
 ## Uwagi
 
 - Kontakty wypisane, odbite i zgłaszające spam też są tworzone w Mauticu, od razu z blokadą DNC. Dzięki temu działają jak lista wykluczeń przy późniejszych importach z innych źródeł.
 - Kontakty `unconfirmed`, czyli bez potwierdzonego zapisu, dostają tag `ml-niepotwierdzony` i nie trafiają do segmentu newslettera. Jeśli nie chcesz ich w Mauticu wcale, dodaj `--status=active,unsubscribed,bounced,junk`.
-- Komenda nie przenosi pojedynczych otwarć i kliknięć, czyli historii aktywności kontaktu. Sumy trafiają do pól `ml_…`, tagów zaangażowania i opisów maili.
-- Formularzy MailerLite API nie podaje w postaci, którą da się odtworzyć. Formularze zrób w Mauticu od nowa i podepnij pod segment newslettera.
-- Limit API MailerLite to 120 zapytań na minutę. Przy odpowiedzi 429 komenda czeka tyle, ile każe Retry-After.
+- Limit API MailerLite to 120 zapytań na minutę. Przy odpowiedzi 429 komenda czeka tyle, ile każe nagłówek Retry-After.
 
 ## Testy bez Mautica
 
@@ -123,8 +160,8 @@ Nowe segmenty grup Mautic przeliczy w zwykłym cronie `mautic:segments:update`.
 cd Tests && composer install && php smoke.php
 ```
 
-Test sprawdza klienta API na atrapie HTTP (stronicowanie, 429, grupy, segmenty), odczyt pliku TSV, planowanie zmian, w tym ponowne uruchomienie bez zmian, oraz raport CSV.
+Test sprawdza klienta API na atrapie HTTP (stronicowanie, 429, grupy, segmenty we wszystkich statusach, kampanie, automatyzacje, adres podglądu), odczyt pliku TSV, planowanie zmian (w tym ponowne uruchomienie bez zmian), podziały, porządkowanie imion, filtry gotowych segmentów i raport CSV.
 
 ## Licencja
 
-GPL-3.0-or-later, Fundacja FEER.
+GPL-3.0-or-later. Autor: Ziemowit Gil <ziemowit.gil@gmail.com>.
