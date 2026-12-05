@@ -99,6 +99,12 @@ Klucza nie wpisuj do repozytorium. Zapisz go na serwerze:
 umask 077; printf '%s' 'TU-KLUCZ' > ~/mautic/secrets/mailerlite-api-key
 ```
 
+Instalacja na marketing.feer.org.pl (5.12.2026):
+
+![Instalacja: git clone, cache:clear, mautic:plugins:reload, mautic:feer:clear-cache](docs/instalacja.png)
+
+Uwaga: w Mauticu 6.0.10 `mautic:plugins:reload` wywraca się przy aktualizacji wersji pluginu bez encji Doctrine (`PluginUpdateEvent … $metadata … null given`). Obejście: przed `mautic:plugins:reload` ustawić nową wersję w bazie, np. `~/mautic/bin/console dbal:run-sql "UPDATE plugins SET version = '1.1.0' WHERE bundle = 'MauticMailerLiteImportBundle'"`.
+
 ## Użycie
 
 Najpierw zawsze tryb próbny z raportem. Pokaże, ile duplikatów zostałoby scalonych, ile kontaktów, segmentów i maili powstałoby:
