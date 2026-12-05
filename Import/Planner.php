@@ -47,6 +47,8 @@ final class Planner
         private bool $splits = true,
         private bool $tidy = true,
         private ?\DateTimeImmutable $now = null,
+        private ?Themes $themes = null,
+        private bool $domainTypes = true,
     ) {
         $this->now ??= new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
     }
@@ -151,6 +153,26 @@ final class Planner
             $add = array_merge($add, $want);
             foreach ($has as $t) {
                 if (str_starts_with($t, $prefix) && !in_array($t, $want, true)) {
+                    $rem[] = $t;
+                }
+            }
+        }
+
+        // Tematy z nazw grup (ml-temat-*) i typ adresu po domenie (ml-typ-*).
+        if ($this->splits && null !== $this->themes && null !== $s->groups) {
+            $want = array_keys($this->themes->forGroups($s->groups));
+            $add  = array_merge($add, $want);
+            foreach ($has as $t) {
+                if (str_starts_with($t, Themes::PREFIX) && !in_array($t, $want, true)) {
+                    $rem[] = $t;
+                }
+            }
+        }
+        if ($this->splits && $this->domainTypes && null !== ($type = DomainType::classify($s->email))) {
+            $tag   = DomainType::tag($type);
+            $add[] = $tag;
+            foreach ($has as $t) {
+                if (str_starts_with($t, DomainType::PREFIX) && $t !== $tag) {
                     $rem[] = $t;
                 }
             }

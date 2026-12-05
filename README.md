@@ -41,6 +41,38 @@ Komenda nadaje tagi i zakłada z nich dynamiczne segmenty „MailerLite: …”:
 
 Segmenty dla aktywnych pomijają kontakty z tagami wypisania, odbicia, spamu i braku potwierdzenia. Opierają się na tagach zaangażowania (`ml-klikal`, `ml-otwieral`, `ml-nieaktywny`, `ml-bez-wysylek`), stażu (`ml-staz-…`) i źródła (`ml-zrodlo-…`). Staż liczy się w chwili importu, więc po wyłączeniu MailerLite segmenty „nowi” i „na liście…” przestają się zmieniać.
 
+Gdy w Mauticu są już segmenty z wcześniejszej wersji importu, które robią to samo (`ml-klikajacy`, `ml-otwierajacy`, `ml-nowi`, `ml-nieaktywni`), komenda nie zakłada drugiego takiego samego.
+
+### Podział tematyczny
+
+Grupy w MailerLite zwykle powstają pod jedno wydarzenie: webinar z 2023 roku, zapisy na projekt, lista rezerwowa. Po kilku latach jest ich kilkanaście i trudno wysłać coś „do wszystkich zainteresowanych ADHD”. Dlatego komenda czyta nazwy grup i przypisuje kontaktom tematy:
+
+| Temat | Słowa w nazwie grupy |
+|---|---|
+| Niepełnosprawność i dostępność | niepełnospraw…, dostępn…, WCAG, ETR, głuch…, niewidom… |
+| ADHD i neuroróżnorodność | ADHD, autyz…, spektrum, Asperger |
+| Webinary | webinar… |
+| Szkolenia i kursy | szkoleni…, kurs…, warsztat… |
+| Wydarzenia i konferencje | wydarzeni…, konferencj…, forum, spotkani…, gala |
+| Wolontariat | wolontari… |
+| Organizacje pozarządowe | NGO, pozarząd…, stowarzysz… |
+| Szkoły i edukacja | szkoła, nauczyciel…, uczni…, edukac…, przedszkol… |
+| Partnerzy i współpraca | współprac…, partner… |
+| Kraków | Kraków, MJO |
+
+Słowo musi zaczynać wyraz, więc „ETR” nie łapie „Metro”. Kod projektu w nazwie grupy (np. `19A-GMK-AHD`) daje temat „Projekt 19A-GMK-AHD” i jeden z dwóch podtematów: lista rezerwowa albo uczestnicy i zapisani. Kontakt dostaje tag `ml-temat-<temat>`, a każdy temat ma segment „Temat: …” z aktywnymi bez blokad. Jedna grupa może dać kilka tematów („Zainteresowani webinarami o niepełnosprawności” trafia do webinarów i do niepełnosprawności). Tematy zmieniają się razem z grupami przy każdym imporcie.
+
+Własne tematy dopisuje się w pliku JSON podanym w `--themes-file`. Ten sam klucz zastępuje temat domyślny, a `"enabled": false` go wyłącza:
+
+```json
+{
+  "kultura": {"name": "Kultura", "keywords": ["teatr", "kino", "muzeum"]},
+  "krakow": {"enabled": false}
+}
+```
+
+Druga oś podziału to typ adresu, rozpoznawany po domenie e-maila: adres prywatny (Gmail, WP, Onet, Interia…), urząd i instytucja publiczna (`gov.pl`, urzędy miast, MOPS, PFRON…), szkoła i uczelnia (`edu.pl`, szkoły, uniwersytety), organizacja pozarządowa (`org.pl`, fundacje, stowarzyszenia) oraz firma i inne. Tag `ml-typ-<typ>` i segment „Typ adresu: …”. Rozpoznanie po domenie bywa nieścisłe: ktoś z urzędu może pisać z Gmaila.
+
 ### Kampanie i automatyzacje
 
 - **Kampanie.** Każda wysłana kampania staje się nieopublikowanym mailem segmentowym Mautica „MailerLite: <nazwa> (<data>)”. Treść HTML pochodzi z publicznego podglądu MailerLite (klucz API nie jest tam wysyłany). Gdy podglądu nie ma, mail dostaje treść z wersji tekstowej. Odbiorcami są segmenty grup i segmentów MailerLite, do których kampania poszła. Opis maila podaje datę wysyłki, liczbę wysłanych oraz % otwarć i kliknięć.
@@ -56,6 +88,17 @@ Segmenty dla aktywnych pomijają kontakty z tagami wypisania, odbicia, spamu i b
 - **Scalanie duplikatów.** Przed importem komenda szuka w Mauticu kontaktów z tym samym e-mailem, różniących się wielkością liter albo spacjami, i scala je w najstarszy mechanizmem scalania Mautica. Potem zapisuje wszystkie e-maile małymi literami, bez spacji.
 - **Wielkość liter.** Imię, nazwisko i miasto zapisane samymi wielkimi albo samymi małymi literami dostają poprawną wielkość liter (JAN → Jan). Zapis mieszany zostaje bez zmian (McDonald). Gdy w Mauticu jest „ALA”, a w MailerLite „ala”, komenda poprawia to na „Ala” także bez `--overwrite`.
 - **Spacje.** Zbędne spacje w polach znikają.
+
+## Porządki w segmentach
+
+Po imporcie komenda przegląda segmenty grup i segmentów MailerLite (`ml-grupa-…`, `ml-segment-…`) i archiwizuje te, które nic już nie dają:
+
+- puste,
+- z grupą albo segmentem, którego w MailerLite już nie ma,
+- obejmujące całą listę newslettera, więc niczego nie dzielą,
+- zastąpione segmentem tematycznym (np. „Webinar ADHD 2024” po pojawieniu się „Temat: ADHD i neuroróżnorodność”).
+
+Archiwizacja niczego nie usuwa. Segment zostaje nieopublikowany, dostaje w nazwie „[Archiwum]”, a w opisie datę i powód. Tagi kontaktów zostają, więc wystarczy opublikować segment z powrotem. Segmentów używanych w mailu, kampanii, formularzu albo w filtrze innego segmentu komenda nie rusza i wypisuje w podsumowaniu, gdzie są używane. Segmentów zrobionych ręcznie i tematów z centrum preferencji (`temat-…`) też nie dotyka. Tryb próbny pokazuje pełną listę z powodami.
 
 ## Zasady przy istniejących kontaktach
 
@@ -134,6 +177,10 @@ Najważniejsze opcje:
 | `--no-ml-segments` | Nie pobiera członkostwa w segmentach MailerLite. |
 | `--no-engagement` | Bez tagów zaangażowania. |
 | `--no-splits` | Bez tagów stażu i źródła i bez gotowych podziałów. |
+| `--no-themes` | Bez tematów z nazw grup. |
+| `--themes-file=tematy.json` | Własne tematy (patrz Podział tematyczny). |
+| `--no-domain-types` | Bez typu adresu po domenie. |
+| `--no-cleanup` | Bez archiwizacji zbędnych segmentów grup. |
 | `--no-tidy` | Bez poprawiania wielkości liter w imionach i e-mailach. |
 | `--no-merge-duplicates` | Bez scalania duplikatów. |
 | `--no-campaigns` | Bez przenoszenia kampanii. |

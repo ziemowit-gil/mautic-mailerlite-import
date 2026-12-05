@@ -25,6 +25,9 @@ use MauticPlugin\MauticMailerLiteImportBundle\Import\Plan;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\Planner;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\Report;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\SegmentCatalog;
+use MauticPlugin\MauticMailerLiteImportBundle\Import\SegmentCleanup;
+use MauticPlugin\MauticMailerLiteImportBundle\Import\DomainType;
+use MauticPlugin\MauticMailerLiteImportBundle\Import\Themes;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\Slug;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\Subscriber;
 use Psr\Log\LoggerInterface;
@@ -83,6 +86,10 @@ class ImportMailerLiteCommand extends Command
             ->addOption('ml-segments', null, InputOption::VALUE_NEGATABLE, 'Pobieraj członkostwo w segmentach MailerLite (tagi ml-segment-…).', true)
             ->addOption('engagement', null, InputOption::VALUE_NEGATABLE, 'Tagi zaangażowania ml-klikal / ml-otwieral / ml-nieaktywny / ml-bez-wysylek.', true)
             ->addOption('splits', null, InputOption::VALUE_NEGATABLE, 'Podziały: tagi stażu i źródła zapisu oraz gotowe segmenty (zaangażowani, do reaktywacji, nowi, wykluczenia…).', true)
+            ->addOption('themes', null, InputOption::VALUE_NEGATABLE, 'Podział tematyczny: tagi ml-temat-… z nazw grup MailerLite i segmenty „Temat: …”.', true)
+            ->addOption('themes-file', null, InputOption::VALUE_REQUIRED, 'Plik JSON z własnymi tematami: {"slug": {"name": "…", "keywords": ["…"]}}.')
+            ->addOption('domain-types', null, InputOption::VALUE_NEGATABLE, 'Typ adresu po domenie (prywatny, urząd, szkoła, organizacja, firma): tagi ml-typ-… i segmenty.', true)
+            ->addOption('cleanup', null, InputOption::VALUE_NEGATABLE, 'Archiwizuj zbędne segmenty grup MailerLite (puste, nieistniejące grupy, cała lista, zastąpione tematami). Nic nie usuwa.', true)
             ->addOption('tidy', null, InputOption::VALUE_NEGATABLE, 'Porządkuj imię, nazwisko i miasto (JAN / jan → Jan), zbędne spacje i wielkość liter w e-mailach.', true)
             ->addOption('merge-duplicates', null, InputOption::VALUE_NEGATABLE, 'Scalaj kontakty Mautica z tym samym e-mailem (inna wielkość liter, spacje) w najstarszy.', true)
             ->addOption('campaigns', null, InputOption::VALUE_NEGATABLE, 'Przenieś wysłane kampanie jako maile Mautica (nieopublikowane, z treścią i statystyką w opisie).', true)
@@ -192,6 +199,7 @@ TXT);
         $segmentId    = '' !== $segmentAlias ? $this->newsletterSegment($segmentAlias, $dryRun, $report) : null;
 
         // 5. Kontakty.
+        $themes = Themes::fromFile($input->getOption('themes-file') ?: null);
         $planner = new Planner(
             fieldMap: $fieldMap,
             baseTags: $input->getOption('tag') ?: ['mailerlite', 'newsletter'],
@@ -199,12 +207,14 @@ TXT);
             engagement: (bool) $input->getOption('engagement'),
             splits: (bool) $input->getOption('splits'),
             tidy: (bool) $input->getOption('tidy'),
+            themes: $input->getOption('themes') ? $themes : null,
+            domainTypes: (bool) $input->getOption('domain-types'),
         );
         $repo     = $this->leadModel->getRepository();
         $conn     = $this->em->getConnection();
         $progress = $io->createProgressBar(count($subs));
         $n        = 0;
-        $tagNames = ['group' => [], 'segment' => [], 'source' => []];
+        $tagNames = ['group' => [], 'segment' => [], 'source' => [], 'theme' => [], 'type' => []];
 
         foreach ($subs as $sub) {
             foreach ($sub->groups ?? [] as $g) {
@@ -212,6 +222,12 @@ TXT);
             }
             foreach ($sub->segments ?? [] as $s) {
                 $tagNames['segment'][Planner::SEGMENT_PREFIX.Slug::make($s)] = $s;
+            }
+            if ($input->getOption('themes') && 'active' === $sub->status) {
+                $tagNames['theme'] += $themes->forGroups($sub->groups ?? []);
+            }
+            if ($input->getOption('domain-types') && 'active' === $sub->status && null !== $type = DomainType::classify($sub->email)) {
+                $tagNames['type'][DomainType::tag($type)] = DomainType::NAMES[$type];
             }
             if ('' !== $src = trim((string) ($sub->fields['_source'] ?? ''))) {
                 $tagNames['source'][Planner::SOURCE_PREFIX.Slug::make($src)] = $src;
@@ -255,8 +271,32 @@ TXT);
         }
         if ($input->getOption('splits')) {
             foreach (SegmentCatalog::standard($tagNames['source']) as $def) {
+                $this->ensureSegment($def['alias'], $def['name'], $def['description'].' (mautic:mailerlite:import)', $def, $dryRun, $report, SegmentCatalog::EQUIVALENTS[$def['alias']] ?? []);
+            }
+            foreach (SegmentCatalog::topics($tagNames['theme'], $tagNames['type']) as $def) {
                 $this->ensureSegment($def['alias'], $def['name'], $def['description'].' (mautic:mailerlite:import)', $def, $dryRun, $report);
             }
+        }
+
+        // 6a. Porządki w segmentach z poprzednich importów.
+        if ($input->getOption('cleanup')) {
+            $current = $tagNames['group'] + $tagNames['segment'];
+            foreach ($groups as $g) {
+                $current[Planner::GROUP_PREFIX.Slug::make($g['name'])] = $g['name'];
+            }
+            foreach ($segments as $sg) {
+                $current[Planner::SEGMENT_PREFIX.Slug::make($sg['name'])] = $sg['name'];
+            }
+            $byTag = [];
+            if ($input->getOption('themes')) {
+                foreach ($current as $tag => $name) {
+                    if (str_starts_with($tag, Planner::GROUP_PREFIX) && [] !== $t = $themes->forGroup($name)) {
+                        $byTag[substr($tag, 0, 190)] = array_values($t);
+                    }
+                }
+            }
+            $current = array_combine(array_map(static fn ($t) => substr((string) $t, 0, 190), array_keys($current)), $current);
+            $this->cleanupSegments($segmentId, $current, $byTag, $dryRun, $report, $io);
         }
 
         // 6b. Kampanie i maile automatyzacji.
@@ -497,10 +537,12 @@ TXT);
     /**
      * @param array{all: list<string>, any: list<string>, none: list<string>} $def
      */
-    private function ensureSegment(string $alias, string $name, string $desc, array $def, bool $dryRun, Report $report): void
+    private function ensureSegment(string $alias, string $name, string $desc, array $def, bool $dryRun, Report $report, array $equivalents = []): void
     {
-        if ($this->listModel->getRepository()->findOneBy(['alias' => $alias]) instanceof LeadList) {
-            return; // istnieje — nie nadpisujemy zmian zrobionych w panelu
+        foreach (array_merge([$alias], $equivalents) as $a) {
+            if ($this->listModel->getRepository()->findOneBy(['alias' => $a]) instanceof LeadList) {
+                return; // istnieje (albo jego odpowiednik) — nie dublujemy i nie nadpisujemy zmian z panelu
+            }
         }
         $tagIds = [];
         foreach (array_merge($def['all'], $def['any'], $def['none']) as $tag) {
@@ -526,6 +568,98 @@ TXT);
         $list->setIsGlobal(false);
         $list->setFilters($filters);
         $this->listModel->saveEntity($list);
+    }
+
+    /**
+     * Archiwizuje (odpublikowuje, dopisuje „[Archiwum]”) zbędne segmenty grup i segmentów MailerLite. Nie rusza
+     * segmentów używanych w mailach, kampaniach, formularzach i filtrach innych segmentów.
+     *
+     * @param array<string, string>       $current tag => nazwa grup i segmentów, które są teraz w MailerLite
+     * @param array<string, list<string>> $byTag   tag grupy => tematy, które ją zastępują
+     */
+    private function cleanupSegments(?int $segmentId, array $current, array $byTag, bool $dryRun, Report $report, SymfonyStyle $io): void
+    {
+        $conn  = $this->em->getConnection();
+        $p     = MAUTIC_TABLE_PREFIX;
+        $rows  = $conn->fetchAllAssociative(
+            "SELECT l.id, l.alias, l.name, l.is_published, (SELECT COUNT(*) FROM {$p}lead_lists_leads x WHERE x.leadlist_id = l.id AND x.manually_removed = 0) AS cnt FROM {$p}lead_lists l WHERE l.alias LIKE 'ml-%'"
+        );
+        $listSize = null !== $segmentId ? (int) $conn->fetchOne("SELECT COUNT(*) FROM {$p}lead_lists_leads WHERE leadlist_id = ? AND manually_removed = 0", [$segmentId]) : 0;
+        $used     = $this->segmentUsage();
+        $segments = [];
+        foreach ($rows as $r) {
+            $segments[] = ['id' => (int) $r['id'], 'alias' => (string) $r['alias'], 'name' => (string) $r['name'], 'published' => (bool) $r['is_published'], 'count' => (int) $r['cnt'], 'used' => $used[(int) $r['id']] ?? []];
+            foreach ($used[(int) $r['id']] ?? [] as $u) {
+                if (str_starts_with((string) $r['alias'], Planner::GROUP_PREFIX) || str_starts_with((string) $r['alias'], Planner::SEGMENT_PREFIX)) {
+                    $report->notes[] = 'Zostawiam segment „'.$r['name'].'”, bo używa go '.$u;
+                }
+            }
+        }
+        foreach (SegmentCleanup::choose($segments, $listSize, $current, $byTag) as $c) {
+            $report->inc($dryRun ? 'segmenty do archiwum' : 'segmenty zarchiwizowane');
+            $report->notes[] = sprintf('%s segment „%s” (#%d): %s', $dryRun ? 'Zarchiwizowałbym' : 'Archiwizuję', $c['name'], $c['id'], $c['reason']);
+            if ($dryRun) {
+                continue;
+            }
+            $list = $this->listModel->getEntity($c['id']);
+            if (!$list instanceof LeadList) {
+                continue;
+            }
+            $list->setIsPublished(false);
+            $list->setName(mb_substr(SegmentCleanup::ARCHIVE_PREFIX.$list->getName(), 0, 190));
+            $list->setDescription(trim(($list->getDescription() ?? '')."\n\nZarchiwizowany ".date('Y-m-d').' przez mautic:mailerlite:import: '.$c['reason'].'. Tag kontaktów zostaje; segment można opublikować z powrotem.'));
+            $this->listModel->saveEntity($list);
+        }
+    }
+
+    /**
+     * @return array<int, list<string>> id segmentu => gdzie jest używany
+     */
+    private function segmentUsage(): array
+    {
+        $conn = $this->em->getConnection();
+        $p    = MAUTIC_TABLE_PREFIX;
+        $used = [];
+        foreach ($conn->fetchAllAssociative("SELECT x.leadlist_id AS id, e.name FROM {$p}email_list_xref x JOIN {$p}emails e ON e.id = x.email_id") as $r) {
+            $used[(int) $r['id']][] = 'mail „'.$r['name'].'”';
+        }
+        foreach ($conn->fetchAllAssociative("SELECT x.leadlist_id AS id, c.name FROM {$p}campaign_leadlist_xref x JOIN {$p}campaigns c ON c.id = x.campaign_id") as $r) {
+            $used[(int) $r['id']][] = 'kampania „'.$r['name'].'”';
+        }
+        $ids = static function ($v): array {
+            $out = [];
+            array_walk_recursive($v, static function ($x) use (&$out): void {
+                if (is_scalar($x) && ctype_digit((string) $x)) {
+                    $out[] = (int) $x;
+                }
+            });
+
+            return $out;
+        };
+        $props = static fn (?string $raw) => null === $raw ? [] : (@unserialize($raw, ['allowed_classes' => false]) ?: (json_decode($raw, true) ?: []));
+        foreach ($conn->fetchAllAssociative("SELECT ce.properties, c.name FROM {$p}campaign_events ce JOIN {$p}campaigns c ON c.id = ce.campaign_id WHERE ce.type LIKE '%changelist%' OR ce.type LIKE '%list%'") as $r) {
+            $pr = $props($r['properties']);
+            foreach ($ids([$pr['addToLists'] ?? [], $pr['removeFromLists'] ?? [], $pr['properties']['addToLists'] ?? [], $pr['properties']['removeFromLists'] ?? [], $pr['segments'] ?? [], $pr['properties']['segments'] ?? []]) as $id) {
+                $used[$id][] = 'krok kampanii „'.$r['name'].'”';
+            }
+        }
+        foreach ($conn->fetchAllAssociative("SELECT a.properties, f.name FROM {$p}form_actions a JOIN {$p}forms f ON f.id = a.form_id WHERE a.type LIKE '%changelist%'") as $r) {
+            $pr = $props($r['properties']);
+            foreach ($ids([$pr['addToLists'] ?? [], $pr['removeFromLists'] ?? []]) as $id) {
+                $used[$id][] = 'formularz „'.$r['name'].'”';
+            }
+        }
+        foreach ($conn->fetchAllAssociative("SELECT id, name, filters FROM {$p}lead_lists WHERE filters LIKE '%leadlist%'") as $r) {
+            foreach ((array) $props($r['filters']) as $f) {
+                if ('leadlist' === ($f['type'] ?? $f['field'] ?? null)) {
+                    foreach ($ids([$f['properties']['filter'] ?? $f['filter'] ?? []]) as $id) {
+                        $used[$id][] = 'filtr segmentu „'.$r['name'].'”';
+                    }
+                }
+            }
+        }
+
+        return array_map(static fn ($v) => array_values(array_unique($v)), $used);
     }
 
     /**

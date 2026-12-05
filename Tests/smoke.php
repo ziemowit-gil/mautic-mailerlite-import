@@ -12,7 +12,10 @@ use MauticPlugin\MauticMailerLiteImportBundle\Import\ContactSnapshot;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\FileSource;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\Planner;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\Report;
+use MauticPlugin\MauticMailerLiteImportBundle\Import\DomainType;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\SegmentCatalog;
+use MauticPlugin\MauticMailerLiteImportBundle\Import\SegmentCleanup;
+use MauticPlugin\MauticMailerLiteImportBundle\Import\Themes;
 use MauticPlugin\MauticMailerLiteImportBundle\Import\Subscriber;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\MockResponse;
@@ -180,7 +183,7 @@ check(null === $plans['odbity@example.org']->dncReason, 'odbity, ale w Mauticu j
 check(Planner::DNC_UNSUBSCRIBED === $plans['spam@example.org']->dncReason && str_contains($plans['spam@example.org']->dncComment, 'spam'), 'junk → DNC wypisany z komentarzem o spamie');
 
 $again = $planner->plan($subs['ala@example.org'], new ContactSnapshot(10, ['firstname' => 'Alicja', 'lastname' => 'Kot', 'ml_organizacja' => 'FEER', 'ml_id' => '1', 'ml_sent' => '4', 'ml_opens' => '2'],
-    ['mailerlite', 'newsletter', 'ml-otwieral', 'ml-grupa-szkolenia-i-wydarzenia', 'ml-segment-zaangazowani-2025', 'ml-staz-ponad-rok', 'ml-zrodlo-form'], 0, true, new DateTimeImmutable('2024-03-01 10:00:00')));
+    ['mailerlite', 'newsletter', 'ml-otwieral', 'ml-grupa-szkolenia-i-wydarzenia', 'ml-segment-zaangazowani-2025', 'ml-staz-ponad-rok', 'ml-zrodlo-form', 'ml-typ-organizacja'], 0, true, new DateTimeImmutable('2024-03-01 10:00:00')));
 check(!$again->hasChanges(), 'ponowne uruchomienie po imporcie → bez zmian (idempotentne)');
 
 $active = $planner->plan($subs['ala@example.org'], new ContactSnapshot(10, [], [], Planner::DNC_UNSUBSCRIBED, true, null));
@@ -219,6 +222,54 @@ check(2 === count($rows) && 'nie-mail' === $rows[1], 'TSV: BOM, tabulator, błę
 $jan = $rows[0];
 check($jan instanceof Subscriber && 'jan@example.org' === $jan->email && 'active' === $jan->status && 1 === $jan->clicks && 'Poland' === $jan->fields['country'] && null === $jan->groups, 'TSV: e-mail, statystyki, Location → country, grupy nieznane');
 check(in_array('ml-klikal', $planner->plan($jan, null)->addTags, true), 'TSV: tag zaangażowania');
+
+
+// ---------- Tematy, typ adresu, porządki ----------
+echo "Tematy\n";
+$th = new Themes();
+$t1 = $th->forGroup('Zainteresowani webinarami o niepełnosprawności');
+check(isset($t1['ml-temat-webinary'], $t1['ml-temat-niepelnosprawnosc']) && 2 === count($t1), 'grupa → webinary + niepełnosprawność');
+$t2 = $th->forGroup('Webinar ADHD 2024');
+check(isset($t2['ml-temat-adhd'], $t2['ml-temat-webinary']), 'ADHD + webinary');
+$t3 = $th->forGroup('19A-GMK-AHD lista rezerwowa');
+check(isset($t3['ml-temat-projekt-19a-gmk-ahd'], $t3['ml-temat-projekt-19a-gmk-ahd-rezerwa']) && !isset($t3['ml-temat-projekt-19a-gmk-ahd-uczestnicy']), 'kod projektu + lista rezerwowa');
+check([] === $th->forGroup('Aktualności - strona'), 'bez dopasowania → bez tematu');
+check(!isset($th->forGroup('Petrecenie')['ml-temat-adhd']) && [] === $th->forGroup('Metro'), 'słowa kluczowe od początku słowa (etr ≠ Metro)');
+$json = sys_get_temp_dir().'/ml-themes-'.getmypid().'.json';
+file_put_contents($json, '{"kultura": {"name": "Kultura", "keywords": ["teatr", "kino"]}, "krakow": {"enabled": false}}');
+$tf = Themes::fromFile($json);
+@unlink($json);
+check(isset($tf->forGroup('Kino FEER')['ml-temat-kultura']) && [] === $tf->forGroup('MJO Kraków'), 'plik tematów: nowy temat, wyłączony domyślny');
+
+check('prywatny' === DomainType::classify('a@Gmail.com') && 'urzad' === DomainType::classify('b@um.krakow.pl') && 'urzad' === DomainType::classify('c@mops.gdansk.pl'), 'typ: prywatny, urząd');
+check('edukacja' === DomainType::classify('d@uj.edu.pl') && 'edukacja' === DomainType::classify('e@sp12.krakow.pl') && 'urzad' === DomainType::classify('h@pfron.org.pl') && 'urzad' === DomainType::classify('i@uw.gov.pl'), 'typ: edukacja przed urzędem, gov.pl zawsze urząd');
+check('organizacja' === DomainType::classify('f@feer.org.pl') && 'firma' === DomainType::classify('g@acme.pl') && null === DomainType::classify('zly'), 'typ: organizacja, firma, błędny');
+
+$pt = new Planner(['name' => 'firstname'], themes: $th, now: new DateTimeImmutable('2026-12-05'));
+$tp = $pt->plan(new Subscriber('x@uj.edu.pl', 'active', [], ['Webinar ADHD 2024']), new ContactSnapshot(1, [], ['ml-temat-wolontariat', 'ml-typ-firma', 'ml-grupa-webinar-adhd-2024'], 0, true, null));
+check(in_array('ml-temat-adhd', $tp->addTags, true) && in_array('ml-typ-edukacja', $tp->addTags, true), 'planner: tagi tematu i typu');
+check(in_array('ml-temat-wolontariat', $tp->removeTags, true) && in_array('ml-typ-firma', $tp->removeTags, true), 'planner: nieaktualny temat i typ zdjęte');
+$tn = $pt->plan(new Subscriber('x@uj.edu.pl', 'active'), new ContactSnapshot(1, [], ['ml-temat-wolontariat'], 0, true, null));
+check(!in_array('ml-temat-wolontariat', $tn->removeTags, true), 'grupy nieznane (plik) → tematów nie ruszamy');
+
+$topics = SegmentCatalog::topics(['ml-temat-adhd' => 'ADHD i neuroróżnorodność'], ['ml-typ-urzad' => 'urząd']);
+check(2 === count($topics) && 'Temat: ADHD i neuroróżnorodność' === $topics[0]['name'] && 'ml-typ-urzad' === $topics[1]['alias'], 'segmenty tematów i typów');
+check(!in_array('ml-nowi', array_column(SegmentCatalog::standard(), 'alias'), true) && ['ml-nowi'] === SegmentCatalog::EQUIVALENTS['ml-bez-wysylek'], 'katalog bez kolizji z ml-nowi');
+
+$seg = static fn (int $id, string $alias, int $count, array $used = [], bool $pub = true, string $name = '') => ['id' => $id, 'alias' => $alias, 'name' => $name ?: $alias, 'published' => $pub, 'count' => $count, 'used' => $used];
+$ch = SegmentCleanup::choose([
+    $seg(1, 'ml-grupa-pusta', 0),
+    $seg(2, 'ml-grupa-stara', 5),
+    $seg(3, 'ml-segment-ngo', 664),
+    $seg(4, 'ml-grupa-webinar-adhd-2024', 40),
+    $seg(5, 'ml-grupa-aktualnosci-strona', 62),
+    $seg(6, 'ml-grupa-uzywana', 0, ['mail „X”']),
+    $seg(7, 'ml-klikajacy', 0),
+    $seg(8, 'ml-grupa-pusta2', 0, [], false),
+    $seg(9, 'ml-grupa-arch', 0, [], true, '[Archiwum] x'),
+], 664, ['ml-grupa-pusta' => 'a', 'ml-segment-ngo' => 'NGO', 'ml-grupa-webinar-adhd-2024' => 'W', 'ml-grupa-aktualnosci-strona' => 'A', 'ml-grupa-uzywana' => 'U'], ['ml-grupa-webinar-adhd-2024' => ['Webinary']]);
+check([1, 2, 3, 4] === array_column($ch, 'id'), 'porządki: pusty, nieistniejący, cała lista, zastąpiony tematem');
+check(str_contains($ch[3]['reason'], 'Webinary') && 'pusty' === $ch[0]['reason'], 'porządki: powody');
 
 echo PHP_EOL.($fail ? "BŁĘDÓW: $fail" : 'Wszystko OK').PHP_EOL;
 exit($fail ? 1 : 0);

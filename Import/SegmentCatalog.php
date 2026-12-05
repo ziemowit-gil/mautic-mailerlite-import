@@ -13,6 +13,38 @@ namespace MauticPlugin\MauticMailerLiteImportBundle\Import;
  */
 final class SegmentCatalog
 {
+    /** Segmenty z wcześniejszych wersji importu, które robią to samo: gdy istnieją, nowego nie zakładamy. */
+    public const EQUIVALENTS = [
+        'ml-aktywni-klikajacy'   => ['ml-klikajacy'],
+        'ml-aktywni-otwierajacy' => ['ml-otwierajacy'],
+        'ml-bez-wysylek'         => ['ml-nowi'],
+        'ml-do-reaktywacji'      => ['ml-nieaktywni'],
+    ];
+
+    /**
+     * Segmenty tematyczne (ml-temat-*) i typu adresu (ml-typ-*), tylko aktywni bez blokad.
+     *
+     * @param array<string, string> $themes tag => nazwa tematu
+     * @param array<string, string> $types  tag => nazwa typu
+     *
+     * @return list<array{alias: string, name: string, description: string, all: list<string>, any: list<string>, none: list<string>}>
+     */
+    public static function topics(array $themes, array $types = []): array
+    {
+        $blocked = array_values(Planner::STATUS_TAGS);
+        $out     = [];
+        ksort($themes);
+        foreach ($themes as $tag => $name) {
+            $out[] = ['alias' => substr($tag, 0, 190), 'name' => 'Temat: '.$name, 'description' => 'Aktywni z grup MailerLite o temacie „'.$name.'” (słowa kluczowe w nazwie grupy).', 'all' => ['mailerlite'], 'any' => [$tag], 'none' => $blocked];
+        }
+        ksort($types);
+        foreach ($types as $tag => $name) {
+            $out[] = ['alias' => $tag, 'name' => 'Typ adresu: '.$name, 'description' => 'Aktywni, których adres e-mail wskazuje na: '.$name.' (rozpoznane po domenie, bywa nieścisłe).', 'all' => ['mailerlite'], 'any' => [$tag], 'none' => $blocked];
+        }
+
+        return $out;
+    }
+
     /**
      * @param array<string, string> $sources tag źródła => nazwa źródła z MailerLite
      *
@@ -31,7 +63,7 @@ final class SegmentCatalog
         $add('ml-aktywni-otwierajacy', 'aktywni otwierający, bez kliknięć', 'Aktywni, którzy otwierali maile, ale nie klikali.', ['ml-otwieral'], $blocked);
         $add('ml-do-reaktywacji', 'do reaktywacji', 'Aktywni, którzy dostawali maile, ale żadnego nie otworzyli.', ['ml-nieaktywny'], $blocked);
         $add('ml-bez-wysylek', 'bez wysyłek', 'Aktywni, którzy nie dostali jeszcze żadnego maila (np. świeżo zapisani). Dobrzy na powitanie.', ['ml-bez-wysylek'], $blocked);
-        $add('ml-nowi', 'nowi (do 3 miesięcy)', 'Aktywni zapisani w ostatnich 3 miesiącach (stan z ostatniego importu).', ['ml-staz-do-3-mies'], $blocked);
+        $add('ml-staz-do-3-mies', 'nowi (do 3 miesięcy)', 'Aktywni zapisani w ostatnich 3 miesiącach (stan z ostatniego importu).', ['ml-staz-do-3-mies'], $blocked);
         $add('ml-staz-do-roku', 'na liście od 3 do 12 miesięcy', 'Aktywni zapisani od 3 do 12 miesięcy temu (stan z ostatniego importu).', ['ml-staz-do-roku'], $blocked);
         $add('ml-staz-ponad-rok', 'na liście ponad rok', 'Aktywni zapisani ponad rok temu (stan z ostatniego importu).', ['ml-staz-ponad-rok'], $blocked);
         $add('ml-niepotwierdzeni', 'niepotwierdzeni', 'Zapisali się, ale nie potwierdzili zapisu. Nie wysyłaj im newslettera.', ['ml-niepotwierdzony']);
