@@ -315,7 +315,7 @@ TXT);
                 try {
                     $this->importMail($mail, $api, $groups, $segments, $dryRun, $report);
                 } catch (\Throwable $e) {
-                    $report->errors[] = 'mail „'.$mail->name.'”: '.$e->getMessage();
+                    $report->errors[] = 'mail „'.$mail->name.'”: '.$e->getMessage().' ('.self::where($e).')';
                     $this->logger->error('MailerLite import maila '.$mail->mlId.': '.$e->getMessage(), ['exception' => $e]);
                 }
             }
@@ -769,6 +769,17 @@ TXT);
         }
 
         $this->emailModel->saveEntity($email);
+    }
+
+    /** Miejsce błędu: plik i linia oraz pierwsze trzy ramki stosu, do diagnozy bez logu. */
+    private static function where(\Throwable $e): string
+    {
+        $out = [basename($e->getFile()).':'.$e->getLine()];
+        foreach (array_slice($e->getTrace(), 0, 3) as $f) {
+            $out[] = basename((string) ($f['file'] ?? '?')).':'.($f['line'] ?? '?').' '.($f['class'] ?? '').($f['type'] ?? '').($f['function'] ?? '');
+        }
+
+        return implode(' ← ', $out);
     }
 
     private function summary(SymfonyStyle $io, Report $r, bool $dryRun, ?ApiSource $api, float $secs, mixed $csv): void
